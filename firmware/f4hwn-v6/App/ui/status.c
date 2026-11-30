@@ -307,6 +307,27 @@ void UI_DisplayStatus()
         memcpy(line + x, gFontVox, sizeof(gFontVox));
         x1 = x + sizeof(gFontVox) + 1u;
     }
+#ifdef ENABLE_APRS
+    /* Compte a rebours de la prochaine balise APRS (2026-11-30, demande
+     * utilisateur) dans le creneau VOX (libre VOX coupe) : "A30" = 30 s,
+     * "A5m" = minutes au-dela de 99 s. Place ici et non apres le voyant
+     * GPS : la bas il finissait sous le texte batterie ("100%", des x=82)
+     * et sous l'icone verrou. Redessine par APRS_TimeSlice() a chaque
+     * changement de valeur ; rien d'affiche balise coupee ou indicatif
+     * absent ; en SmartBeaconing GPS la cadence courante est decomptee. */
+    else {
+        const uint16_t eta = APRS_BeaconEta();
+        if (eta != 0xFFFF && gScreenToDisplay == DISPLAY_MAIN) {
+            char s[8];
+            if (eta > 99u)
+                sprintf(s, "A%um", (eta + 59u) / 60u);
+            else
+                sprintf(s, "A%u", eta);
+            GUI_DisplaySmallest(s, x, 1, true, true);
+            x1 = x + (uint8_t)(strlen(s) * 4u) + 1u;
+        }
+    }
+#endif
     x += sizeof(gFontVox) + 5u;
 #endif
 

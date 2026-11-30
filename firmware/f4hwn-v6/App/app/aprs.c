@@ -532,7 +532,6 @@ static void APRS_TxFrame(const uint8_t *frame, int flen)
 
     const uint8_t     txv        = gEeprom.TX_VFO;
     const VFO_Info_t  saved_vfo  = gEeprom.VfoInfo[txv];
-    const uint8_t     saved_sc   = gEeprom.ScreenChannel[txv];
     const uint8_t     saved_mrc  = gEeprom.MrChannel[txv];
 
     gEeprom.ScreenChannel[txv] = APRS_TX_CHANNEL;
@@ -555,7 +554,15 @@ static void APRS_TxFrame(const uint8_t *frame, int flen)
     BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, false);
 
     gEeprom.VfoInfo[txv]       = saved_vfo;
-    gEeprom.ScreenChannel[txv] = saved_sc;
+    /* ⚠️ ScreenChannel from CHANNEL_SAVE, not a pre-TX ScreenChannel
+     * snapshot -- the exact 2026-10-12 fix already applied to
+     * APP_RunAprs()'s restore (see its comment): the two fields can
+     * legitimately disagree on the same VFO, and a stale MR value in the
+     * snapshot restored a plain frequency-mode VFO as "MR" after every
+     * beacon TX (2026-11-30 user report: "lors de l'emission d'une trame,
+     * le canal VFO passe en mode memoire MR"). CHANNEL_SAVE is the field
+     * actually tuned/displayed, so it is the one to resurrect. */
+    gEeprom.ScreenChannel[txv] = saved_vfo.CHANNEL_SAVE;
     gEeprom.MrChannel[txv]     = saved_mrc;
     RADIO_SelectVfos();
     RADIO_SetupRegisters(true);          /* back to RX, exactly as before --
@@ -976,32 +983,43 @@ static const uint16_t s_sb_prof[2][7] = {
  * "corner pegging" -- an extra beacon when the course changes by more than a
  * speed-dependent threshold. Returns true when a beacon is due now; latches
  * its own timing.  Only called while a live GPS fix is available.            */
+/* File scope (2026-11-30): APRS_BeaconEta() derives the status-bar countdown
+ * from the same timing state. */
+static uint32_t s_sb_last_10ms;
+static uint16_t s_sb_last_course;
+
+static uint16_t APRS_SbRate(void)      /* current speed-dependent period, s */
+{
+    const uint16_t *p = s_sb_prof[APRS_SB_ROW];
+    uint16_t v = s_gps.speed_kmh;
+    return (v <= p[0]) ? p[2]
+         : (v >= p[1]) ? p[3]
+         : (uint16_t)((uint32_t)p[3] * p[1] / v);
+}
+
 static bool APRS_SmartBeaconDue(void)
 {
-    static uint32_t last_10ms;
-    static uint16_t last_course;
-
     const uint16_t *p = s_sb_prof[APRS_SB_ROW];
     uint16_t v   = s_gps.speed_kmh;
-    uint16_t sec = (uint16_t)((SCHEDULER_GetTick10ms() - last_10ms) / 100u);
+    uint16_t sec = (uint16_t)((SCHEDULER_GetTick10ms() - s_sb_last_10ms) / 100u);
 
-    uint16_t rate = (v <= p[0]) ? p[2]
-                  : (v >= p[1]) ? p[3]
-                  : (uint16_t)((uint32_t)p[3] * p[1] / v);
+    uint16_t rate = APRS_SbRate();
 
     bool due = sec >= rate;
 
     if (!due && v > p[0] && sec >= p[6]) {           /* corner pegging */
-        int16_t dc = (int16_t)((int16_t)s_gps.course - (int16_t)last_course);
+        int16_t dc = (int16_t)((int16_t)s_gps.course - (int16_t)s_sb_last_course);
         if (dc < -180) dc += 360; else if (dc > 180) dc -= 360;
         if (dc < 0) dc = (int16_t)-dc;
         if (dc >= (int16_t)(p[4] + p[5] / v))
             due = true;
     }
 
-    if (due) { last_10ms = SCHEDULER_GetTick10ms(); last_course = s_gps.course; }
+    if (due) { s_sb_last_10ms = SCHEDULER_GetTick10ms(); s_sb_last_course = s_gps.course; }
     return due;
 }
+
+static void APRS_BeaconTimeSlice(void);
 
 void APRS_TimeSlice(void)
 {
@@ -1091,7 +1109,34 @@ void APRS_TimeSlice(void)
         }
     }
 
-    if (gAprsCfg.interval_s == 0)
+    /* status-bar countdown to the next timed beacon (2026-11-30 user
+     * request): redraw the status line whenever the displayed value would
+     * change -- a fixed 5 s refresh unsynchronized with the second
+     * boundaries made the countdown look erratic (user report) */
+    {
+        static uint16_t s_eta_shown = 0xFFFF;
+        const uint16_t eta = APRS_BeaconEta();
+        if (eta != s_eta_shown) {
+            s_eta_shown = eta;
+            if (gScreenToDisplay == DISPLAY_MAIN)
+                gUpdateStatus = true;
+        }
+    }
+
+    APRS_BeaconTimeSlice();
+}
+
+/* Timed / SmartBeacon transmit decision, shared by APRS_TimeSlice() (main
+ * tick) and APP_RunAprs()'s own blocking loop (2026-11-30 user request: the
+ * beacon must also go out while the APRS screen or popup is open -- that
+ * loop blocks the main tick, so the auto beacon silently paused there). */
+static void APRS_BeaconTimeSlice(void)
+{
+    /* KISS: the host is the TNC, this station never beacons on its own.
+     * APRS_TimeSlice() already returns before reaching this in KISS mode;
+     * this guard covers the APP_RunAprs() loop call (the config screen can
+     * be open in KISS mode too). */
+    if ((gAprsCfg.opts & APRS_OPT_KISS) || gAprsCfg.interval_s == 0)
         return;
 
     const bool sb      = APRS_SB_IS(gAprsCfg.interval_s);
@@ -1106,10 +1151,24 @@ void APRS_TimeSlice(void)
         return;
 
     /* channel busy (RX in progress) or already transmitting: hold off ~3 s on
-     * the timed paths; live SmartBeaconing just re-checks on the next tick */
-    if (gCurrentFunction == FUNCTION_TRANSMIT ||
-        gCurrentFunction == FUNCTION_RECEIVE  ||
-        gCurrentFunction == FUNCTION_MONITOR) {
+     * the timed paths; live SmartBeaconing just re-checks on the next tick.
+     * ⚠️ SQL 0 (monitor, 2026-11-30 on user report "une seule trame part, la
+     * touche 5 marche"): with the squelch thresholds at zero the squelch
+     * never closes, so gCurrentFunction sat in FUNCTION_RECEIVE forever and
+     * this hold-off re-armed itself every 3 s -- the AUTO beacon never fired
+     * at any interval, while the manual key-5 beacon kept working because it
+     * goes through APRS_CanTransmitNow() alone, whose SQL-0 branch (above)
+     * was already fixed to read the C-Board channel state instead. Same
+     * sources here: a real TX, the C-Board "busy" at SQL 0, g_SquelchLost
+     * otherwise -- NOT gCurrentFunction (FUNCTION_RECEIVE/MONITOR), which
+     * (a) is permanently RECEIVE at SQL 0 and (b) is frozen while
+     * APP_RunAprs()'s loop blocks the main tick; g_SquelchLost stays live
+     * in both contexts (main tick, and the popup's mini-squelch poll). */
+    bool chan_hold = (gCurrentFunction == FUNCTION_TRANSMIT);
+    if (!chan_hold)
+        chan_hold = (gEeprom.SQUELCH_LEVEL == 0) ? (s_chan_busy != 0)
+                                                 : g_SquelchLost;
+    if (chan_hold) {
         if (!sb_live)
             s_next_beacon_10ms = SCHEDULER_GetTick10ms() + 300;
         return;
@@ -1124,6 +1183,29 @@ void APRS_TimeSlice(void)
         s_next_beacon_10ms = SCHEDULER_GetTick10ms() + (uint32_t)period * 100u;
     }
     APRS_Beacon();
+}
+
+/* Seconds until the next timed beacon, for the main-screen countdown:
+ * 0xFFFF = no timed beacon to count down (interval off, no callsign). Live
+ * SmartBeaconing (2026-11-30 user report "l'affichage ne fonctionne pas en
+ * mode SB"): counts down the current speed-dependent period -- the worst
+ * case, since corner pegging can transmit earlier, and it stretches or
+ * shrinks as the speed changes. */
+uint16_t APRS_BeaconEta(void)
+{
+    if (gAprsCfg.interval_s == 0 ||
+        gAprsCfg.call[0] == 0 || strcmp(gAprsCfg.call, "NOCALL") == 0)
+        return 0xFFFF;
+    if (APRS_SB_IS(gAprsCfg.interval_s) &&
+        (gAprsCfg.opts & APRS_OPT_GPS) && APRS_GpsFixValid()) {
+        uint16_t rate    = APRS_SbRate();
+        uint16_t elapsed = (uint16_t)((SCHEDULER_GetTick10ms() - s_sb_last_10ms) / 100u);
+        return (elapsed < rate) ? (uint16_t)(rate - elapsed) : 0;
+    }
+    int32_t d = (int32_t)(s_next_beacon_10ms - SCHEDULER_GetTick10ms());
+    if (d < 0)
+        d = 0;
+    return (uint16_t)((uint32_t)(d + 99) / 100u);   /* round up to full seconds */
 }
 
 /* Channel 170's RX frequency, cached: SETTINGS_FetchChannelFrequency() reads
@@ -2167,6 +2249,13 @@ void APP_RunAprs(void)
          * it, whichever comes first -- effectively never sent. */
         APRS_DigipeatTimeSlice();
         APRS_MsgTimeSlice();             /* keep the "121 MHz report" retrying */
+        APRS_BeaconTimeSlice();          /* 2026-11-30 user request: the timed
+                                          * beacon keeps firing while this
+                                          * screen/popup is open (same borrow/
+                                          * restore as a digipeat TX here; on
+                                          * the borrowed APRS-RP screen the
+                                          * slot is already channel 170 and
+                                          * comes back to it) */
 
         /* "Light on frame": reported on air as "the backlight stays dark
          * through the whole popup, then flashes on right as it closes" --

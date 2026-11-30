@@ -517,7 +517,6 @@ static void APRS_TxFrame(const uint8_t *frame, int flen)
 
     const uint8_t     txv        = gEeprom.TX_VFO;
     const VFO_Info_t  saved_vfo  = gEeprom.VfoInfo[txv];
-    const uint8_t     saved_sc   = gEeprom.ScreenChannel[txv];
     const uint8_t     saved_mrc  = gEeprom.MrChannel[txv];
 
     gEeprom.ScreenChannel[txv] = APRS_TX_CHANNEL;
@@ -540,7 +539,10 @@ static void APRS_TxFrame(const uint8_t *frame, int flen)
     BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, false);
 
     gEeprom.VfoInfo[txv]       = saved_vfo;
-    gEeprom.ScreenChannel[txv] = saved_sc;
+    /* ScreenChannel from CHANNEL_SAVE, not a pre-TX snapshot (same
+     * 2026-10-12/2026-11-30 fix as f4hwn-v6: a stale MR value in the
+     * snapshot restored a frequency-mode VFO as "MR" after every beacon). */
+    gEeprom.ScreenChannel[txv] = saved_vfo.CHANNEL_SAVE;
     gEeprom.MrChannel[txv]     = saved_mrc;
     RADIO_SelectVfos();
     RADIO_SetupRegisters(true);          /* back to RX, exactly as before */
@@ -964,6 +966,8 @@ static bool APRS_SmartBeaconDue(void)
     return due;
 }
 
+static void APRS_BeaconTimeSlice(void);
+
 void APRS_TimeSlice(void)
 {
     APRS_Ensure();
@@ -1057,7 +1061,19 @@ void APRS_TimeSlice(void)
         }
     }
 
-    if (kiss || gAprsCfg.interval_s == 0)
+    if (kiss)
+        return;
+
+    APRS_BeaconTimeSlice();
+}
+
+/* Timed / SmartBeacon transmit decision, shared by APRS_TimeSlice() (main
+ * tick) and APP_RunAprs()'s own blocking loop (2026-11-30 user request: the
+ * beacon must also go out while the APRS screen or popup is open -- that
+ * loop blocks the main tick, so the auto beacon silently paused there). */
+static void APRS_BeaconTimeSlice(void)
+{
+    if ((gAprsCfg.opts & APRS_OPT_KISS) || gAprsCfg.interval_s == 0)
         return;
 
     const bool sb      = APRS_SB_IS(gAprsCfg.interval_s);
@@ -1072,10 +1088,24 @@ void APRS_TimeSlice(void)
         return;
 
     /* channel busy (RX in progress) or already transmitting: hold off ~3 s on
-     * the timed paths; live SmartBeaconing just re-checks on the next tick */
-    if (gCurrentFunction == FUNCTION_TRANSMIT ||
-        gCurrentFunction == FUNCTION_RECEIVE  ||
-        gCurrentFunction == FUNCTION_MONITOR) {
+     * the timed paths; live SmartBeaconing just re-checks on the next tick.
+     * ⚠️ SQL 0 (monitor, 2026-11-30 on user report "une seule trame part, la
+     * touche 5 marche"): with the squelch thresholds at zero the squelch
+     * never closes, so gCurrentFunction sits in FUNCTION_RECEIVE forever and
+     * this hold-off re-armed itself every 3 s -- the AUTO beacon never fired
+     * at any interval, while the manual key-5 beacon kept working because it
+     * goes through APRS_CanTransmitNow() alone, whose SQL-0 branch (above)
+     * was already fixed to read the C-Board channel state instead. Same
+     * sources here: a real TX, the C-Board "busy" at SQL 0, g_SquelchLost
+     * otherwise -- NOT gCurrentFunction (FUNCTION_RECEIVE/MONITOR), which
+     * (a) is permanently RECEIVE at SQL 0 and (b) is frozen while
+     * APP_RunAprs()'s loop blocks the main tick; g_SquelchLost stays live
+     * in both contexts (main tick, and the popup's mini-squelch poll). */
+    bool chan_hold = (gCurrentFunction == FUNCTION_TRANSMIT);
+    if (!chan_hold)
+        chan_hold = (gEeprom.SQUELCH_LEVEL == 0) ? (s_chan_busy != 0)
+                                                 : g_SquelchLost;
+    if (chan_hold) {
         if (!sb_live)
             s_next_beacon_10ms = millis10() + 300;
         return;
@@ -1921,7 +1951,6 @@ void APP_RunAprs(void)
     const uint8_t borrow_vfo = gEeprom.TX_VFO;
     const bool    borrowed   = !popup;
     VFO_Info_t saved_vfo = gEeprom.VfoInfo[borrow_vfo];
-    uint8_t    saved_sc  = gEeprom.ScreenChannel[borrow_vfo];
     uint8_t    saved_mrc = gEeprom.MrChannel[borrow_vfo];
     uint8_t    saved_rxv = gEeprom.RX_VFO;
     if (borrowed) {
@@ -2040,6 +2069,9 @@ void APP_RunAprs(void)
                                           * not chopped (cheap: 1 reg read) */
         APRS_DigipeatTimeSlice();
         APRS_MsgTimeSlice();             /* keep the "121 MHz report" retrying */
+        APRS_BeaconTimeSlice();          /* 2026-11-30 user request: the timed
+                                          * beacon keeps firing while this
+                                          * screen/popup is open */
 
         /* "Light on frame": the one-shot BACKLIGHT_TurnOn() from
          * aprs_rx_arrived() (fired once, the instant the frame decodes) was
@@ -2265,7 +2297,9 @@ void APP_RunAprs(void)
 
     if (borrowed) {                    /* give channel 170's slot back to the VFO */
         gEeprom.VfoInfo[borrow_vfo]       = saved_vfo;
-        gEeprom.ScreenChannel[borrow_vfo] = saved_sc;
+        /* ScreenChannel from CHANNEL_SAVE, not a snapshot -- see
+         * APRS_TxFrame()'s restore comment (f4hwn-v6 fix 2026-10-12) */
+        gEeprom.ScreenChannel[borrow_vfo] = saved_vfo.CHANNEL_SAVE;
         gEeprom.MrChannel[borrow_vfo]     = saved_mrc;
         gEeprom.RX_VFO                    = saved_rxv;
     }

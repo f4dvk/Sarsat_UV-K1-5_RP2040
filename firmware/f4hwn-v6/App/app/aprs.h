@@ -147,6 +147,9 @@ bool APRS_KeepAwake(void);            /* true => block battery-save (RX on 144-1
 void APRS_MyPosition(int32_t *lat_e5, int32_t *lon_e5);  /* GPS fix or manual */
 bool APRS_GpsFixValid(void);          /* a fresh GPS fix is available          */
 uint8_t APRS_GpsState(void);          /* 0 no module / 1 searching / 2 locked  */
+uint16_t APRS_BeaconEta(void);        /* s before the next timed beacon;
+                                       * 0xFFFF = none (off / no call / live
+                                       * SmartBeaconing) -- status-bar countdown */
 
 /* Cache the last SARSAT 1G beacon the RP2040 decoded (SARSAT_CMD_BEACON /
  * 0x06C2) so the "Send SARSAT" APRS message can relay its position. */
